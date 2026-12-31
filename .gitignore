@@ -1,0 +1,6 @@
+# Build outputs
+out/
+src/
+cache/
+*_key
+*_key.pub

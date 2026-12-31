@@ -1,0 +1,13 @@
+# =============================================================================
+# inventory.yml — Inventory for kernel build
+#
+# Usage:
+#   # Build only:
+#   ansible-playbook -i inventory.yml playbook.yml
+#
+#   # Override variables:
+#   ansible-playbook -i inventory.yml playbook.yml -e kernel_branch=longterm -e num_jobs=8
+# =============================================================================
+
+[build_hosts]
+localhost ansible_connection=local

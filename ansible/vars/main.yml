@@ -1,0 +1,26 @@
+# =============================================================================
+# Variables for kernel build playbook
+# =============================================================================
+
+# Directory paths (relative to playbook location)
+cache_dir: "{{ playbook_dir | dirname }}/cache"
+out_dir: "{{ playbook_dir | dirname }}/out/{{ 'modular' if modular | bool else 'monolithic' }}"
+keys_dir: "{{ playbook_dir | dirname }}/keys"
+config_dir: "{{ playbook_dir | dirname }}/config"
+
+# Kernel selection
+kernel_branch: stable       # stable | longterm | mainline
+kernel_version: ""          # pinned version (overrides kernel_branch)
+
+# Build configuration
+modular: true               # false: build everything into the kernel (monolithic)
+# LOCALVERSION suffix; differs per variant so both can be installed side by side
+localversion: "-kernel.org{{ '-monolithic' if not modular | bool else '' }}"
+# num_jobs: parallel make jobs (defaults to nproc at runtime — set here to override)
+clean_build: false          # remove source tree before extracting
+
+# Derived from "modular" — not meant to be overridden
+build_dir: "..build{{ '-modular' if modular | bool else '' }}"
+config_fragment: >-
+  {{ config_dir ~ '/kernel.fragment' if modular | bool
+     else src_dir ~ '/' ~ build_dir ~ '/monolithic.fragment' }}

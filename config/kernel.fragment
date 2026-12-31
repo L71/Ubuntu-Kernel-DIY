@@ -1,0 +1,1082 @@
+# =============================================================================
+# kernel.fragment
+# The single list of kernel features, for Ubuntu 26.04 server targets.
+#
+# Intended to boot on both bare-metal x86_64 and KVM/QEMU VMs, and able to host
+# KVM VMs itself. Used as-is for the modular kernel (the default build). For the
+# monolithic kernel, scripts/make-monolithic.sh turns every =m into =y and
+# module support off.
+#
+# Choosing a value:
+#   =m  the default choice for drivers, filesystems and protocols
+#   =y  options Kconfig only offers as y/n, and what must always be built in
+#   =n  options defconfig (or a Kconfig default) would otherwise enable
+#   A driver set to =y by mistake still works, but is built into both kernels.
+#
+# Deliberately built-in, although available as modules:
+#   - serial/EFI/VESA consoles, PS/2 keyboard, RTC, ACPI button/fan/thermal
+#     (needed before modules load, or for early boot messages)
+#   - virtio core, PCI transport and IOMMU (must exist before the devices)
+#   - cubic, fq_codel, mq-deadline (kernel defaults), script/ELF loading
+#   - I2C and HWMON cores (built-in ACPI and thermal features depend on them)
+#   - PTP KVM clock and haltpoll cpuidle (nothing would auto-load them)
+#
+# The modular kernel REQUIRES an initramfs on the target: the root disk and
+# filesystem drivers are modules. Ubuntu/Debian generate one when the package is
+# installed. It also lacks MD_AUTODETECT (in-kernel assembly of old 0.90-metadata
+# RAID arrays), which needs built-in MD; mdadm assembles arrays instead.
+#
+# Every line here must take effect: scripts/check-config.sh compares this file
+# with the resolved .config and fails the build on any mismatch.
+#
+# Key features:
+#   - Full container support (cgroup v2, CPU limits, memory limits, namespaces)
+#   - AppArmor (default Ubuntu LSM) + Yama + Landlock + Lockdown + BPF-LSM
+#   - Comprehensive netfilter/nftables + iptables-legacy compat for UFW
+#   - WireGuard + IPsec (IPv4+IPv6) + VXLAN + GENEVE + IPIP + TUN
+#   - Bonding + 802.1Q VLAN tagging
+#   - LVM thin provisioning, MD RAID, NVMe, AHCI SATA
+#   - KVM guest + virtio + memory hotplug + virtio-rng
+#   - KVM host (Intel VT-x / AMD-V) + vhost + VFIO PCI passthrough
+#   - Hardware RAID/SAS HBAs, Intel VMD, iSCSI and NVMe/TCP initiators
+#   - IPMI, TPM, ECC reporting (physical-server BMC/MeM features)
+#   - Mellanox/Broadcom/Emulex NICs, Intel TCO hardware watchdog, snap squashfs
+#   - Hardened usercopy, FORTIFY_SOURCE, init-on-{alloc,free}, shuffle-page
+#
+# Maintenance:
+#   After each kernel bump, re-run on a real target and compare `dmesg` /
+#   `lsmod` (of the distro kernel) against what's missing.  Add missing
+#   drivers here, re-build, and re-test.
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Core / architecture
+# ---------------------------------------------------------------------------
+CONFIG_X86_64=y
+CONFIG_X86=y
+CONFIG_64BIT=y
+# x86_64 default is 64; CPUs beyond NR_CPUS are ignored at boot
+CONFIG_NR_CPUS=512
+CONFIG_HPET_TIMER=y
+CONFIG_DMI=y
+CONFIG_ACPI=y
+CONFIG_ACPI_HOTPLUG_CPU=y
+CONFIG_ACPI_HOTPLUG_MEMORY=y      # now effective with MEMORY_HOTPLUG=y below
+CONFIG_ACPI_HOTPLUG_IOAPIC=y
+CONFIG_ACPI_NUMA=y
+CONFIG_ACPI_PROCESSOR=y
+CONFIG_NUMA=y
+CONFIG_KVM_GUEST=y
+CONFIG_PARAVIRT=y
+CONFIG_PARAVIRT_SPINLOCKS=y
+CONFIG_PARAVIRT_TIME_ACCOUNTING=y
+CONFIG_SWIOTLB=y
+CONFIG_IOMMU_SUPPORT=y
+CONFIG_INTEL_IOMMU=y
+CONFIG_AMD_IOMMU=y
+CONFIG_X86_IO_APIC=y
+CONFIG_X86_LOCAL_APIC=y
+CONFIG_X86_TSC=y
+CONFIG_X86_PM_TIMER=y
+CONFIG_X86_VSYSCALL_EMULATION=y
+CONFIG_X86_UMIP=y
+CONFIG_CPU_MITIGATIONS=y
+CONFIG_CPU_FREQ=y
+CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y
+CONFIG_CPU_IDLE=y
+CONFIG_X86_INTEL_PSTATE=y
+CONFIG_X86_AMD_PSTATE=y
+CONFIG_CPU_FREQ_GOV_USERSPACE=m
+CONFIG_CPU_FREQ_GOV_ONDEMAND=m
+CONFIG_X86_ACPI_CPUFREQ=m
+CONFIG_X86_PKG_TEMP_THERMAL=m
+CONFIG_X86_MSR=m
+CONFIG_X86_CPUID=m
+CONFIG_PERF_EVENTS_INTEL_UNCORE=m
+CONFIG_PERF_EVENTS_INTEL_RAPL=m
+CONFIG_PERF_EVENTS_INTEL_CSTATE=m
+CONFIG_PERF_EVENTS_AMD_UNCORE=m
+# KVM guest ergonomics — entropy source + memory hotplug
+CONFIG_MEMORY_HOTPLUG=y
+CONFIG_HW_RANDOM_VIRTIO=m
+CONFIG_MEMORY_HOTREMOVE=y
+CONFIG_VIRTIO_MEM=m
+CONFIG_VIRTIO_IOMMU=y
+CONFIG_FW_CFG_SYSFS=m
+CONFIG_PVPANIC=y
+CONFIG_PVPANIC_PCI=m
+CONFIG_PVH=y
+
+# ---------------------------------------------------------------------------
+# KVM host — run VMs on this kernel (QEMU/libvirt)
+# ---------------------------------------------------------------------------
+CONFIG_KVM=m
+CONFIG_KVM_INTEL=m
+CONFIG_KVM_AMD=m
+# In-kernel virtio backends + macvtap guest networking
+CONFIG_VHOST_NET=m
+CONFIG_VHOST_VSOCK=m
+CONFIG_MACVTAP=m
+# PCI passthrough (needs the IOMMU: boot with intel_iommu=on on Intel)
+CONFIG_VFIO=m
+CONFIG_VFIO_PCI=m
+# Merge identical guest pages (off until enabled via /sys/kernel/mm/ksm)
+CONFIG_KSM=y
+
+# ---------------------------------------------------------------------------
+# Module support (make-monolithic.sh sets MODULES=n and drops the MODULE_* lines)
+# ---------------------------------------------------------------------------
+CONFIG_MODULES=y
+CONFIG_MODULE_UNLOAD=y
+CONFIG_MODULE_FORCE_UNLOAD=n
+# xz-compressed .ko files. Do not switch to zstd: dracut initramfs images on
+# Ubuntu 26.10 use BusyBox modprobe, which cannot unpack zstd, so the root
+# filesystem driver fails to load. gzip is not supported by Ubuntu's kmod.
+CONFIG_MODULE_COMPRESS=y
+CONFIG_MODULE_COMPRESS_XZ=y
+CONFIG_MODULE_COMPRESS_ALL=y
+# Modules are signed with a key generated per build tree. Unsigned modules
+# (e.g. DKMS) still load but taint the kernel; SIG_FORCE would reject them.
+CONFIG_MODULE_SIG=y
+CONFIG_MODULE_SIG_ALL=y
+CONFIG_MODULE_SIG_SHA512=y
+CONFIG_MODULE_SIG_FORCE=n
+
+# ---------------------------------------------------------------------------
+# Initramfs — required by the modular kernel, optional for the monolithic one
+# ---------------------------------------------------------------------------
+CONFIG_BLK_DEV_INITRD=y
+
+# ---------------------------------------------------------------------------
+# Block devices / storage
+# ---------------------------------------------------------------------------
+CONFIG_BLK_DEV=y
+CONFIG_BLK_DEV_LOOP=m
+CONFIG_BLK_DEV_RAM=m
+CONFIG_VIRTIO_BLK=m
+CONFIG_MQ_IOSCHED_KYBER=m
+
+# ATA/SATA — AHCI-era controllers (modern hardware) + Marvell
+CONFIG_ATA=m
+CONFIG_SATA_AHCI=m
+CONFIG_SATA_AHCI_PLATFORM=m
+CONFIG_ATA_BMDMA=y
+CONFIG_ATA_PIIX=m
+CONFIG_ATA_GENERIC=m
+CONFIG_ATA_FORCE=y
+CONFIG_SATA_MV=m
+# Legacy PROMISE/SIL/SIS/ULI/VIA/VITESSE/ACARD/INIC162X removed —
+# pre-AHCI-era controllers that haven't shipped in 20+ years.
+
+# NVMe
+CONFIG_NVME_CORE=m
+CONFIG_BLK_DEV_NVME=m
+CONFIG_NVME_MULTIPATH=y
+CONFIG_NVME_TCP=m
+CONFIG_VMD=m                       # NVMe behind Intel Volume Management Device
+
+# SCSI (covers many virtual and physical controllers)
+CONFIG_SCSI=m
+CONFIG_SCSI_DMA=y
+CONFIG_SCSI_PROC_FS=y
+CONFIG_SCSI_LOWLEVEL=y
+CONFIG_SCSI_COMMON=m
+CONFIG_SCSI_VIRTIO=m
+CONFIG_SCSI_FC_ATTRS=m
+CONFIG_SCSI_ISCSI_ATTRS=m
+CONFIG_SCSI_SRP_ATTRS=m
+CONFIG_BLK_DEV_SD=m                 # SCSI disk — essential for /dev/sd* devices
+CONFIG_BLK_DEV_SR=m
+CONFIG_CHR_DEV_SG=m
+CONFIG_SCSI_SAS_ATTRS=m
+CONFIG_RAID_ATTRS=m
+
+# Hardware RAID / SAS HBAs — the root disk sits behind these on most rack servers
+CONFIG_MEGARAID_SAS=m               # Broadcom/LSI MegaRAID, Dell PERC
+CONFIG_SCSI_MPT3SAS=m               # LSI SAS2/SAS3 HBAs
+CONFIG_SCSI_MPI3MR=m                # Broadcom SAS4 / tri-mode
+CONFIG_SCSI_SMARTPQI=m              # Microchip / HPE Smart Array Gen10+
+CONFIG_SCSI_HPSA=m                  # HP Smart Array Gen8/Gen9
+CONFIG_SCSI_AACRAID=m               # Adaptec
+CONFIG_ISCSI_TCP=m                  # software iSCSI initiator
+CONFIG_SCSI_DH=y                    # multipath device handlers
+CONFIG_SCSI_DH_ALUA=m
+CONFIG_USB_UAS=m
+
+# MD RAID (software RAID)
+CONFIG_MD=y
+CONFIG_BLK_DEV_MD=m
+CONFIG_MD_LINEAR=m
+CONFIG_MD_RAID0=m
+CONFIG_MD_RAID1=m
+CONFIG_MD_RAID10=m
+CONFIG_MD_RAID456=m
+
+# DM (device mapper — LVM)
+CONFIG_BLK_DEV_DM=m
+CONFIG_DM_CRYPT=m
+CONFIG_DM_SNAPSHOT=m
+CONFIG_DM_MIRROR=m
+CONFIG_DM_ZERO=m
+CONFIG_DM_MULTIPATH=m
+CONFIG_DM_THIN_PROVISIONING=m   # LVM thin pools — very common on servers
+CONFIG_DM_RAID=m                # LVM RAID volumes
+CONFIG_DM_CACHE=m
+CONFIG_DM_CACHE_SMQ=m
+CONFIG_DM_INTEGRITY=m
+CONFIG_DM_VERITY=m
+CONFIG_DM_UEVENT=y
+CONFIG_DM_MULTIPATH_ST=m
+
+# ---------------------------------------------------------------------------
+# Network (NICs — physical + virtio)
+# ---------------------------------------------------------------------------
+CONFIG_NET=y
+CONFIG_NET_CORE=y
+CONFIG_NETDEVICES=y
+
+# Intel NICs
+CONFIG_E1000=m
+CONFIG_E1000E=m
+CONFIG_IGB=m
+CONFIG_IGBVF=m
+CONFIG_IGC=m
+CONFIG_I40E=m
+CONFIG_I40EVF=m
+CONFIG_IXGBE=m
+CONFIG_IXGBEVF=m
+CONFIG_ICE=m                     # E800 series (25/100G)
+CONFIG_E100=m
+CONFIG_LIBETH=m
+CONFIG_LIBETH_XDP=m
+
+# Realtek NICs
+CONFIG_R8169=m
+CONFIG_8139TOO=m
+CONFIG_PHYLIB=m
+CONFIG_REALTEK_PHY=m
+
+# Mellanox NICs (ConnectX-3 / ConnectX-4 and later)
+# NOTE: MLX4_DEBUG is forced =y by Kconfig (its prompt is gated by EXPERT, which
+# is off), so it can't be disabled from a fragment. Harmless: it only compiles
+# debug code into mlx4_core, with output off by default at runtime. Turning it
+# off would require CONFIG_EXPERT=y, which also drops LPC_ICH and weakens KASLR.
+CONFIG_MLX4_EN=m                 # ConnectX-3 (mlx4)
+CONFIG_MLX5_CORE=m               # ConnectX-4+ (mlx5)
+CONFIG_MLX5_CORE_EN=y            # mlx5 Ethernet (bool, no default — set explicitly)
+CONFIG_MLXFW=m                   # Mellanox firmware flashing (mstflint)
+
+# Broadcom NICs (NetXtreme / NetXtreme II / NetXtreme-C/E)
+CONFIG_BNX2=m                    # older NetXtreme (BCM57xx)
+CONFIG_BNX2X=m                   # NetXtreme II (BCM57710/57800 series)
+CONFIG_BNXT=m                    # NetXtreme-C/E (BCM573xx/574xx)
+CONFIG_TIGON3=m
+
+# Emulex NICs (OneConnect)
+CONFIG_BE2NET=m
+
+# Other server / desktop NICs
+CONFIG_QED=m                     # QLogic/Marvell FastLinQ core
+CONFIG_QEDE=m                    # FastLinQ Ethernet
+CONFIG_CHELSIO_T4=m
+CONFIG_SFC=m                     # Solarflare
+CONFIG_AQTION=m                  # Aquantia/Marvell 10G desktop
+CONFIG_SKY2=m
+CONFIG_FORCEDETH=m
+
+# Virtio
+CONFIG_VIRTIO_NET=m
+CONFIG_VIRTIO_BALLOON=m
+CONFIG_NET_FAILOVER=m
+CONFIG_FAILOVER=m
+CONFIG_VIRTIO_CONSOLE=m
+CONFIG_VIRTIO_INPUT=m
+
+# ---------------------------------------------------------------------------
+# Networking — core
+# ---------------------------------------------------------------------------
+CONFIG_INET=y
+CONFIG_IPV6=y
+CONFIG_IP_ADVANCED_ROUTER=y
+CONFIG_IP_MULTIPLE_TABLES=y
+CONFIG_NET_VRF=m
+CONFIG_IP_PNP=n                  # in-kernel DHCP/BOOTP — only for diskless NFS root
+
+# IPsec (VPN support) — IPv4 + IPv6
+CONFIG_INET_ESP=m
+CONFIG_INET_AH=m
+CONFIG_INET6_ESP=m
+CONFIG_INET6_AH=m
+CONFIG_INET6_IPCOMP=m
+CONFIG_INET_ESPINTCP=y          # ESP-over-TCP for NAT traversal (strongswan)
+CONFIG_INET6_ESPINTCP=y
+CONFIG_XFRM_INTERFACE=m
+CONFIG_XFRM_USER=m
+CONFIG_NET_IPVTI=m
+CONFIG_IPV6_VTI=m
+CONFIG_CRYPTO_CHACHA20POLY1305=m
+
+# Hardware AES + the AF_ALG interface used by cryptsetup and strongSwan
+CONFIG_CRYPTO_AES_NI_INTEL=m
+CONFIG_CRYPTO_USER_API_HASH=m
+CONFIG_CRYPTO_USER_API_SKCIPHER=m
+CONFIG_CRYPTO_USER_API_AEAD=m
+
+# IPv6 routing helpers
+CONFIG_IPV6_SUBTREES=y
+CONFIG_IPV6_MULTIPLE_TABLES=y
+
+# Socket monitoring (DIAG) — netlink SOCK_DIAG interface used by `ss`,
+# `ss -K`, and direct netlink consumers. Without these, `ss` still works via
+# its /proc fallback, but the netlink interface is absent.
+CONFIG_INET_DIAG=m
+CONFIG_INET_TCP_DIAG=m
+CONFIG_INET_UDP_DIAG=m
+CONFIG_INET_RAW_DIAG=m
+CONFIG_UNIX_DIAG=m
+CONFIG_PACKET_DIAG=m
+CONFIG_NETLINK_DIAG=m
+
+# ---------------------------------------------------------------------------
+# Netfilter / firewall
+# ---------------------------------------------------------------------------
+
+# CRITICAL: prevent defconfig from auto-selecting unwanted netfilter symbols.
+# Without this, every netfilter symbol with "default m if NETFILTER_ADVANCED=n"
+# gets pulled in regardless of what this fragment sets.
+CONFIG_NETFILTER_ADVANCED=y
+
+CONFIG_NETFILTER=y
+CONFIG_NETFILTER_INGRESS=y
+CONFIG_NETFILTER_EGRESS=y
+
+# Connection tracking
+CONFIG_NF_CONNTRACK=m
+CONFIG_NF_CONNTRACK_SECMARK=y
+CONFIG_NF_CT_NETLINK=m          # netlink interface for iptables-nft (UFW needs this)
+CONFIG_NF_CONNTRACK_MARK=y
+CONFIG_NF_CONNTRACK_ZONES=y
+CONFIG_NF_CONNTRACK_EVENTS=y
+CONFIG_NF_CONNTRACK_LABELS=y
+CONFIG_NF_CONNTRACK_TIMEOUT=y
+CONFIG_NF_CONNTRACK_TFTP=m
+CONFIG_NF_CONNTRACK_FTP=m
+CONFIG_NF_CONNTRACK_IRC=m
+CONFIG_NF_CONNTRACK_SIP=m
+CONFIG_NF_DEFRAG_IPV4=m
+CONFIG_NF_DEFRAG_IPV6=m
+
+# Netlink interface (required for conntrack userspace API)
+CONFIG_NETFILTER_NETLINK=y
+CONFIG_NETFILTER_NETLINK_LOG=m
+CONFIG_NETFILTER_NETLINK_QUEUE=m
+
+# xtables (iptables/ip6tables)
+CONFIG_NETFILTER_XTABLES=m
+CONFIG_NETFILTER_XT_MARK=m
+CONFIG_NETFILTER_XT_CONNMARK=m
+CONFIG_NETFILTER_XT_MATCH_STATE=m
+CONFIG_NETFILTER_XT_MATCH_CONNTRACK=m
+CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=m
+CONFIG_NETFILTER_XT_MATCH_POLICY=m
+CONFIG_NETFILTER_XT_TARGET_LOG=m
+CONFIG_NETFILTER_XT_TARGET_NFLOG=m
+CONFIG_NETFILTER_XT_TARGET_SECMARK=m
+CONFIG_NETFILTER_XT_TARGET_CONNSECMARK=m
+CONFIG_NETFILTER_XT_TARGET_TCPMSS=m
+CONFIG_NETFILTER_XT_TARGET_MASQUERADE=m
+CONFIG_NETFILTER_XT_TARGET_REDIRECT=m
+CONFIG_NETFILTER_XT_NAT=m        # DNAT/SNAT targets — docker -p, Kubernetes services
+CONFIG_NETFILTER_XT_TARGET_CT=m
+CONFIG_NETFILTER_XT_TARGET_MARK=m
+CONFIG_NETFILTER_XT_TARGET_CONNMARK=m
+CONFIG_NETFILTER_XT_TARGET_TPROXY=m
+CONFIG_NETFILTER_XT_TARGET_NFQUEUE=m
+CONFIG_NETFILTER_XT_TARGET_NETMAP=m
+CONFIG_NETFILTER_XT_TARGET_HL=m
+# Matches used by Docker, kube-proxy, Calico/Cilium and common firewall rules
+CONFIG_NETFILTER_XT_MATCH_COMMENT=m
+CONFIG_NETFILTER_XT_MATCH_MULTIPORT=m
+CONFIG_NETFILTER_XT_MATCH_MARK=m
+CONFIG_NETFILTER_XT_MATCH_CONNMARK=m
+CONFIG_NETFILTER_XT_MATCH_STATISTIC=m
+CONFIG_NETFILTER_XT_MATCH_RECENT=m
+CONFIG_NETFILTER_XT_MATCH_HASHLIMIT=m
+CONFIG_NETFILTER_XT_MATCH_PHYSDEV=m
+CONFIG_NETFILTER_XT_MATCH_SOCKET=m
+CONFIG_NETFILTER_XT_MATCH_CGROUP=m
+CONFIG_NETFILTER_XT_MATCH_BPF=m
+CONFIG_NETFILTER_XT_MATCH_OWNER=m
+CONFIG_NETFILTER_XT_MATCH_IPRANGE=m
+CONFIG_NETFILTER_XT_MATCH_CONNLIMIT=m
+CONFIG_NETFILTER_XT_MATCH_NFACCT=m
+CONFIG_NETFILTER_XT_MATCH_IPVS=m
+CONFIG_NETFILTER_NETLINK_ACCT=m
+
+# ipset — Calico, kube-proxy IPVS mode, fail2ban
+CONFIG_IP_SET=m
+CONFIG_NETFILTER_XT_SET=m
+CONFIG_IP_SET_HASH_IP=m
+CONFIG_IP_SET_HASH_NET=m
+CONFIG_IP_SET_HASH_IPPORT=m
+CONFIG_IP_SET_HASH_IPPORTIP=m
+CONFIG_IP_SET_HASH_IPPORTNET=m
+CONFIG_IP_SET_BITMAP_PORT=m
+CONFIG_IP_SET_LIST_SET=m
+
+# IPVS load balancing (kube-proxy IPVS mode, keepalived)
+CONFIG_IP_VS=m
+CONFIG_IP_VS_PROTO_TCP=y
+CONFIG_IP_VS_PROTO_UDP=y
+CONFIG_IP_VS_IPV6=y
+CONFIG_IP_VS_NFCT=y
+CONFIG_IP_VS_RR=m
+CONFIG_IP_VS_WRR=m
+CONFIG_IP_VS_LC=m
+CONFIG_IP_VS_SH=m
+
+# NAT core + targets
+CONFIG_NF_NAT=m
+CONFIG_NF_NAT_MASQUERADE=y
+CONFIG_NF_NAT_REDIRECT=y
+CONFIG_NF_NAT_FTP=m
+CONFIG_NF_NAT_SIP=m
+CONFIG_NF_NAT_TFTP=m
+
+# Reject / logging
+CONFIG_NF_REJECT_IPV4=m
+CONFIG_NF_REJECT_IPV6=m
+CONFIG_NF_LOG_SYSLOG=m
+CONFIG_NF_LOG_IPV4=m
+CONFIG_NF_LOG_IPV6=m
+CONFIG_NF_LOG_ARP=m
+
+# nftables — inet family (mixed IPv4/IPv6 tables)
+CONFIG_NF_TABLES=m
+CONFIG_NF_TABLES_INET=y
+CONFIG_NFT_REJECT_IPV4=m
+CONFIG_NFT_REJECT_IPV6=m
+CONFIG_NF_TABLES_ARP=y
+CONFIG_NF_TABLES_BRIDGE=m
+CONFIG_NF_TABLES_NETDEV=y
+
+# ---------------------------------------------------------------------------
+# nftables extension objects — required for UFW (nftables backend)
+#
+# UFW uses nftables under the hood. Without these extension
+# objects, UFW reports warnings like:
+#   "Extension conntrack revision 0 not supported, missing kernel module?"
+# ---------------------------------------------------------------------------
+
+# Core expressions
+CONFIG_NFT_CT=m                    # conntrack match — needed by all stateful rules
+CONFIG_NFT_LIMIT=m                 # rate limiting
+CONFIG_NFT_LOG=m                   # packet logging
+CONFIG_NFT_NUMGEN=m                # number generator (random, counter)
+CONFIG_NFT_HASH=m                  # hash operation
+CONFIG_NFT_SOCKET=m                # socket match
+
+# Reject / deny
+CONFIG_NFT_REJECT=m                # base reject support
+CONFIG_NFT_REJECT_INET=m           # inet-family reject (TCP reset + ICMP)
+
+# NAT (depends on NF_CONNTRACK + NF_NAT + NF_TABLES_IPV4/6 — all set above)
+CONFIG_NFT_NAT=m                   # NAT expression
+CONFIG_NFT_MASQ=m                  # masquerade (SNAT)
+CONFIG_NFT_REDIR=m                 # redirect (DNAT/port forward)
+
+# addrtype / FIB lookups
+CONFIG_NFT_FIB=m
+# NFT_FIB_INET is silently dropped unless both per-family symbols are set
+CONFIG_NFT_FIB_IPV4=m
+CONFIG_NFT_FIB_IPV6=m
+CONFIG_NFT_FIB_INET=m
+
+# xtables compatibility — allows iptables commands over nftables
+CONFIG_NFT_COMPAT=m                # x_tables over nf_tables
+
+# Advanced rules (quota, connlimit, etc.)
+CONFIG_NFT_CONNLIMIT=m             # per-connection rate limiting
+CONFIG_NFT_QUOTA=m                 # byte/count quotas
+CONFIG_NFT_TPROXY=m
+CONFIG_NFT_QUEUE=m
+# Per-family socket and TPROXY helpers
+CONFIG_NF_SOCKET_IPV4=m
+CONFIG_NF_SOCKET_IPV6=m
+CONFIG_NF_TPROXY_IPV4=m
+CONFIG_NF_TPROXY_IPV6=m
+
+# Flow offload (if FLOW_TABLE base is available in this kernel)
+CONFIG_NF_FLOW_TABLE=m             # flow table core
+CONFIG_NF_FLOW_TABLE_INET=m        # inet-family flow offload
+CONFIG_NFT_FLOW_OFFLOAD=m          # nft "flow add" expression
+
+# nftables table backends — required for nf_tables to actually work
+# NF_TABLES_INET=y alone is not enough; IPv4 and IPv6 backends must be explicit
+CONFIG_NF_TABLES_IPV4=y
+CONFIG_NF_TABLES_IPV6=y
+
+# xtables-legacy extensions — needed for UFW before.rules/before6.rules
+# With NETFILTER_ADVANCED=y these default to n and must be explicit
+# The IPv6 routing-header match ("-m rt", used by UFW's before6.rules) is
+# IP6_NF_MATCH_RT; there is no NETFILTER_XT_MATCH_RT symbol.
+CONFIG_IP6_NF_MATCH_RT=m
+CONFIG_NETFILTER_XT_MATCH_LIMIT=m
+CONFIG_NETFILTER_XT_MATCH_HL=m
+CONFIG_IP6_NF_TARGET_HL=m
+
+# Legacy compat — enabled for iptables-legacy and 32-bit iptables binaries on 64-bit kernels
+CONFIG_NETFILTER_XTABLES_COMPAT=y
+CONFIG_NETFILTER_XTABLES_LEGACY=y
+CONFIG_NETFILTER_NETLINK_GLUE_CT=y
+# Legacy tables beyond filter/mangle
+CONFIG_IP_NF_NAT=m
+CONFIG_IP6_NF_NAT=m
+CONFIG_IP_NF_RAW=m
+CONFIG_IP6_NF_RAW=m
+CONFIG_IP_NF_TARGET_REJECT=m
+CONFIG_IP6_NF_TARGET_REJECT=m
+CONFIG_IP_NF_MATCH_RPFILTER=m
+CONFIG_IP6_NF_MATCH_RPFILTER=m
+# iptables-legacy core and tables
+CONFIG_IP_NF_IPTABLES=m
+CONFIG_IP_NF_IPTABLES_LEGACY=m
+CONFIG_IP_NF_FILTER=m
+CONFIG_IP_NF_MANGLE=m
+CONFIG_IP6_NF_IPTABLES=m
+CONFIG_IP6_NF_IPTABLES_LEGACY=m
+CONFIG_IP6_NF_FILTER=m
+CONFIG_IP6_NF_MANGLE=m
+CONFIG_IP6_NF_MATCH_IPV6HEADER=m
+
+# IPv6 — routers and VPN gateways need router preference / route info from RAs
+CONFIG_IPV6_MIP6=n
+CONFIG_IPV6_OPTIMISTIC_DAD=n
+CONFIG_IPV6_ROUTER_PREF=y
+CONFIG_IPV6_ROUTE_INFO=y
+
+# Disable multicast routing (not needed on servers) — but keep multicast
+# packet processing enabled for Docker DNS, Kubernetes CNI, etc.
+CONFIG_IP_MULTICAST=y
+CONFIG_IP_MROUTE=n
+CONFIG_IP_MROUTE_COMMON=n
+CONFIG_IP_PIMSM_V1=n
+CONFIG_IP_PIMSM_V2=n
+
+# Disable verbose routing log
+CONFIG_IP_ROUTE_VERBOSE=n
+
+# Overlay tunnel drivers — for CNI / VXLAN / GENEVE networking
+CONFIG_TUN=m                       # /dev/net/tun — TAP/TUN device
+CONFIG_VXLAN=m
+CONFIG_GENEVE=m
+CONFIG_NET_IPGRE_DEMUX=m
+CONFIG_NET_IPGRE=m
+CONFIG_IPV6_GRE=m
+CONFIG_NET_UDP_TUNNEL=m
+CONFIG_NET_IPIP=m                 # IPIP tunnel (Calico default mode)
+CONFIG_INET_TUNNEL=m
+
+# Host NIC features
+CONFIG_BONDING=m                  # LACP / active-backup NIC bonding
+CONFIG_VLAN_8021Q=m               # 802.1Q VLAN tagging (host + containers)
+
+# IPv6 tunnels
+CONFIG_IPV6_SIT=m                 # IPv6-in-IPv4 (6in4)
+CONFIG_IPV6_SIT_6RD=n
+CONFIG_IPV6_TUNNEL=m              # IPv4/IPv6-in-IPv6
+
+# Traffic control — Cilium and other eBPF CNIs attach via clsact/cls_bpf; the
+# CNI bandwidth plugin uses TBF + IFB
+CONFIG_NET_SCH_INGRESS=m
+CONFIG_NET_SCH_HTB=m
+CONFIG_NET_SCH_TBF=m
+CONFIG_NET_SCH_FQ=m
+CONFIG_NET_SCH_NETEM=m
+CONFIG_NET_CLS_BPF=m
+CONFIG_NET_CLS_U32=m
+CONFIG_NET_CLS_FW=m
+CONFIG_NET_CLS_FLOWER=m
+CONFIG_NET_CLS_MATCHALL=m
+CONFIG_NET_CLS_CGROUP=m
+CONFIG_NET_CLS_ACT=y
+CONFIG_NET_ACT_BPF=m
+CONFIG_NET_ACT_MIRRED=m
+CONFIG_NET_ACT_POLICE=m
+CONFIG_IFB=m
+CONFIG_NET_FOU=n
+
+# ---------------------------------------------------------------------------
+# Disable unused network protocol bloat
+# ---------------------------------------------------------------------------
+
+# 9P filesystem (QEMU guest sharing) — not needed on production servers
+CONFIG_NET_9P=n
+CONFIG_NET_9P_FD=n
+CONFIG_NET_9P_VIRTIO=n
+CONFIG_9P_FS=n
+
+# Netconsole (remote kernel logging) — not needed on production VMs
+CONFIG_NETCONSOLE=n
+CONFIG_NETCONSOLE_DYNAMIC=n
+CONFIG_NETCONSOLE_EXTENDED_LOG=n
+
+# Network filesystem clients — NFS/SMB mounts, Kubernetes NFS volumes
+CONFIG_NETWORK_FILESYSTEMS=y
+CONFIG_NFS_FS=m
+CONFIG_NFS_V3=m
+CONFIG_NFS_V4=m
+CONFIG_NFS_V4_2=y
+CONFIG_CIFS=m
+CONFIG_DNS_RESOLVER=m
+CONFIG_RPCSEC_GSS_KRB5=m
+
+# NFS server (NFSD) — export local filesystems; NFSv3 server is automatic
+# with NFSD, NFSD_V4 adds the v4 server (bool: =y in both variants)
+CONFIG_NFSD=m
+CONFIG_NFSD_V4=y
+
+# NETLABEL (SELinux network MAC) — not needed
+CONFIG_NETLABEL=n
+
+# NETPOLL (used by netconsole) — drop with NETCONSOLE
+CONFIG_NETPOLL=n
+
+# CRC32C checksum offload — keep
+CONFIG_NET_CRC32C=y
+
+# PTP (precision time) — keep
+CONFIG_PTP_1588_CLOCK=y
+CONFIG_PTP_1588_CLOCK_OPTIONAL=y
+CONFIG_PTP_1588_CLOCK_KVM=y
+CONFIG_PTP_1588_CLOCK_VMCLOCK=m
+
+# Default qdisc
+CONFIG_NET_SCH_FQ_CODEL=y
+
+# TCP congestion control — BBR for modern networks (better throughput/latency on cloud links), Cubic as default fallback
+CONFIG_TCP_CONG_CUBIC=y
+CONFIG_TCP_CONG_BBR=m
+
+# ---------------------------------------------------------------------------
+# Docker / Podman — container runtime support
+# Without these containers can't start.
+# ---------------------------------------------------------------------------
+
+# Container storage — overlayfs is Docker/Podman's default storage driver
+CONFIG_OVERLAY_FS=m
+
+# Container networking — bridge (docker0), veth pairs, macvlan, ipvlan
+CONFIG_BRIDGE=m
+CONFIG_BRIDGE_NETFILTER=m    # let bridge traffic pass through netfilter (UFW)
+CONFIG_BRIDGE_VLAN_FILTERING=y
+CONFIG_NF_CONNTRACK_BRIDGE=m
+CONFIG_VETH=m
+CONFIG_MACVLAN=m
+CONFIG_IPVLAN=m
+CONFIG_DUMMY=m               # kube-proxy IPVS mode, node-local DNS
+CONFIG_NETKIT=y              # Cilium netkit datapath
+CONFIG_TLS=m
+CONFIG_VSOCKETS=m
+CONFIG_VIRTIO_VSOCKETS=m
+CONFIG_VSOCKETS_LOOPBACK=m
+CONFIG_VSOCKETS_DIAG=m
+
+# cgroup v2 — unified hierarchy, required by modern Docker/Podman.
+# (cgroup v2 has no Kconfig symbol; CGROUPS + controllers come from defconfig.)
+
+# CPU bandwidth provisioning for cgroup v2 — required for --cpus / k8s limits
+CONFIG_CFS_BANDWIDTH=y
+
+# Memory cgroup — required for Docker --memory limits
+CONFIG_MEMCG=y
+
+# Block I/O limits (io.max), pressure stall information, checkpoint/restore (CRIU)
+CONFIG_BLK_DEV_THROTTLING=y
+CONFIG_PSI=y
+CONFIG_CHECKPOINT_RESTORE=y
+
+# eBPF support — required for Cilium/eBPF CNI, some container runtimes
+CONFIG_BPF_SYSCALL=y
+CONFIG_BPF_JIT=y
+CONFIG_BPF_JIT_ALWAYS_ON=y   # no interpreter fallback (Spectre v2 hardening)
+CONFIG_XDP_SOCKETS=y
+
+# cgroup device controller requires BPF to function (kernel 5.17+)
+CONFIG_CGROUP_BPF=y
+
+# LSM-BPF — required for Tetragon / eBPF-based security tooling
+CONFIG_BPF_LSM=y
+# Attaching BPF LSM / fentry programs needs ftrace hooks in kernel functions.
+# Without this, systemd logs "bpf-restrict-fs: Failed to link program".
+CONFIG_FUNCTION_TRACER=y
+CONFIG_FTRACE_SYSCALLS=y        # per-syscall tracepoints (bpftrace, Falco, Tetragon)
+
+# ---------------------------------------------------------------------------
+# WireGuard (secure network tunnel — userspace wireguard-tools needed)
+# ---------------------------------------------------------------------------
+CONFIG_WIREGUARD=m
+CONFIG_CRYPTO_LIB_CURVE25519=m
+CONFIG_CRYPTO_LIB_CHACHA=m
+CONFIG_CRYPTO_LIB_POLY1305=m
+
+# ---------------------------------------------------------------------------
+# Vendor drivers — only what we need
+# ---------------------------------------------------------------------------
+CONFIG_NET_VENDOR_INTEL=y
+CONFIG_NET_VENDOR_REALTEK=y
+CONFIG_NET_VENDOR_MELLANOX=y
+CONFIG_NET_VENDOR_EMULEX=y
+CONFIG_NET_VENDOR_BROADCOM=y
+
+# ---------------------------------------------------------------------------
+# Filesystems
+# ---------------------------------------------------------------------------
+CONFIG_EXT4_FS=m
+CONFIG_EXT4_FS_POSIX_ACL=y
+CONFIG_EXT4_FS_SECURITY=y
+CONFIG_XFS_FS=m
+CONFIG_XFS_QUOTA=y
+CONFIG_XFS_POSIX_ACL=y
+CONFIG_BTRFS_FS=m
+CONFIG_BTRFS_FS_POSIX_ACL=y
+CONFIG_BINFMT_MISC=m
+CONFIG_FUSE_FS=m
+CONFIG_VIRTIO_FS=m               # host directory sharing into VMs
+CONFIG_CONFIGFS_FS=m
+CONFIG_TMPFS=y
+CONFIG_FANOTIFY=y
+CONFIG_SQUASHFS=m                # squashfs — snap packages use squashfs images
+CONFIG_SQUASHFS_XZ=y             # Ubuntu snaps are XZ-compressed squashfs — required for snap mounts
+CONFIG_SQUASHFS_LZO=y            # some snaps use LZO
+CONFIG_SQUASHFS_ZSTD=y
+CONFIG_SQUASHFS_XATTR=y
+CONFIG_ISO9660_FS=m
+CONFIG_VFAT_FS=m
+CONFIG_NLS_CODEPAGE_437=m
+CONFIG_NLS_ASCII=m
+CONFIG_NLS_ISO8859_1=m
+CONFIG_NLS_UTF8=m
+CONFIG_AUTOFS_FS=m
+CONFIG_QFMT_V2=m
+CONFIG_HUGETLBFS=y
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+# defconfig makes this =m once modules exist; keep it available at early boot
+CONFIG_EFIVAR_FS=y
+CONFIG_EFI_VARS_PSTORE=m
+
+# ---------------------------------------------------------------------------
+# USB / PCI / general I/O
+# ---------------------------------------------------------------------------
+CONFIG_PCI=y
+CONFIG_PCI_MMCONFIG=y
+CONFIG_PCI_PRI=y
+CONFIG_PCI_ATS=y
+CONFIG_PCI_IOV=y
+CONFIG_HOTPLUG_PCI_PCIE=y           # hot-swap NVMe bays
+CONFIG_HOTPLUG_PCI_ACPI=y           # hot-added devices in VMs
+CONFIG_AGP=n
+CONFIG_USB=m
+CONFIG_USB_ANNOUNCE_NEW_DEVICES=y
+CONFIG_USB_EHCI_HCD=m
+CONFIG_USB_OHCI_HCD=m
+CONFIG_USB_UHCI_HCD=m
+CONFIG_USB_XHCI_HCD=m
+CONFIG_USB_XHCI_PLATFORM=m
+CONFIG_USB_OHCI_HCD_PCI=m
+CONFIG_USB_STORAGE=m
+CONFIG_USB_MON=m
+# USB_DWC3 removed — OTG device controller, not needed on servers
+
+# ---------------------------------------------------------------------------
+# Framebuffer / graphics — needed for console output on VMs and bare metal
+# ---------------------------------------------------------------------------
+CONFIG_FB=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_DRM=m
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_PCI_LEGACY=y
+CONFIG_DRM_VIRTIO_GPU=m
+CONFIG_DRM_VIRTIO_GPU_KMS=y
+CONFIG_FB_VESA=y
+CONFIG_FB_CIRRUS=n                 # DRM_CIRRUS_QEMU below replaces it
+CONFIG_VGA_ARB=y
+
+# QEMU emulated VGA adapters
+CONFIG_DRM_BOCHS=m
+CONFIG_DRM_CIRRUS_QEMU=m
+
+# Server BMC graphics (remote console)
+CONFIG_DRM_AST=m                   # ASPEED
+CONFIG_DRM_MGAG200=m               # Matrox G200 (iDRAC, iLO)
+
+# EFI framebuffer — for UEFI boots on real hardware
+CONFIG_FB_EFI=y
+
+# VGA text console — legacy fallback for any PC with a VGA-compatible GPU
+CONFIG_VGA_CONSOLE=y
+# DRM_I915 removed — Intel discrete GPU, not needed for server VMs
+# VGA_SWITCHEROO removed — laptop hybrid-graphics switching
+
+# ---------------------------------------------------------------------------
+# Crypto — needed for LUKS2 disk encryption (XTS mode)
+# ---------------------------------------------------------------------------
+CONFIG_CRYPTO_XTS=m
+# Ciphers, hashes, modes and compression inherited from defconfig or selected by
+# IPsec, SMB, Kerberos, TPM and dm-crypt
+CONFIG_CRYPTO_AES=m
+CONFIG_CRYPTO_CAMELLIA=m
+CONFIG_CRYPTO_CHACHA20=m
+CONFIG_CRYPTO_CBC=m
+CONFIG_CRYPTO_CTR=m
+CONFIG_CRYPTO_CTS=m
+CONFIG_CRYPTO_ECB=m
+CONFIG_CRYPTO_CCM=m
+CONFIG_CRYPTO_GCM=m
+CONFIG_CRYPTO_AUTHENC=m
+CONFIG_CRYPTO_KRB5=m
+CONFIG_CRYPTO_KRB5ENC=m
+CONFIG_CRYPTO_SEQIV=m
+CONFIG_CRYPTO_ECHAINIV=m
+CONFIG_CRYPTO_ESSIV=m
+CONFIG_CRYPTO_CMAC=m
+CONFIG_CRYPTO_HMAC=m
+CONFIG_CRYPTO_SHA1=m
+CONFIG_CRYPTO_SHA256=m
+CONFIG_CRYPTO_DEFLATE=m
+CONFIG_CRYPTO_LZO=m
+CONFIG_CRYPTO_LZ4=m
+
+# ---------------------------------------------------------------------------
+# Debug / performance — keep minimal
+# ---------------------------------------------------------------------------
+# BTF type info (/sys/kernel/btf/vmlinux) — required by Tetragon and other CO-RE
+# eBPF tools. Needs pahole on the build host. The DWARF it is generated from is
+# not in the installed image; BTF itself adds a few MB.
+CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y
+CONFIG_DEBUG_INFO_BTF=y
+CONFIG_KEXEC=y                  # kexec syscall — fast reboot / kdump
+CONFIG_CRASH_DUMP=y             # kdump — capture crash dumps
+CONFIG_STRICT_KERNEL_RWX=y
+CONFIG_DEBUG_RODATA_TEST=n         # rodata permission self-test — not needed in production
+# Inherited debug options with no production use
+CONFIG_DEBUG_ENTRY=n
+CONFIG_ACPI_DEBUG=n
+CONFIG_PM_DEBUG=n
+CONFIG_HIBERNATION=n
+# Report hung CPUs and tasks
+CONFIG_SOFTLOCKUP_DETECTOR=y
+CONFIG_HARDLOCKUP_DETECTOR=y
+CONFIG_DETECT_HUNG_TASK=y
+# DEBUG_RODATA / DEBUG_SET_MODULE_RONW are hidden (inert) on x86_64
+
+# ---------------------------------------------------------------------------
+# Power / CPU
+# ---------------------------------------------------------------------------
+# (CPU / power settings moved to Core / architecture section above)
+
+# ---------------------------------------------------------------------------
+# Misc essential
+# ---------------------------------------------------------------------------
+CONFIG_PRINTK=y
+CONFIG_PRINTK_TIME=y
+CONFIG_BUG=y
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
+CONFIG_SECURITY=y
+CONFIG_SECURITYFS=y
+CONFIG_SECURITY_NETWORK=y
+CONFIG_KEYS=y
+CONFIG_USER_NS=y
+CONFIG_PID_NS=y
+CONFIG_NET_NS=y
+CONFIG_UTS_NS=y
+CONFIG_IPC_NS=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_MMU=y
+# Hardening. INIT_ON_FREE costs some performance; boot with init_on_free=0 to
+# turn it off without rebuilding.
+CONFIG_HARDENED_USERCOPY=y
+CONFIG_FORTIFY_SOURCE=y
+CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+CONFIG_INIT_ON_FREE_DEFAULT_ON=y
+CONFIG_SHUFFLE_PAGE_ALLOCATOR=y
+CONFIG_KMALLOC_PARTITION_CACHES=y
+CONFIG_KMALLOC_PARTITION_RANDOM=y
+CONFIG_SLAB_FREELIST_RANDOM=y
+CONFIG_SLAB_FREELIST_HARDENED=y
+CONFIG_LIST_HARDENED=y
+CONFIG_SECURITY_DMESG_RESTRICT=y
+CONFIG_LEGACY_TIOCSTI=n
+# Transparent HugePages — matters for DB/JVM/large-container workloads
+CONFIG_TRANSPARENT_HUGEPAGE=y
+# Auto-reboot 10 s after an oops or panic (unattended servers)
+CONFIG_PANIC_ON_OOPS=y
+CONFIG_PANIC_TIMEOUT=10
+# Security LSMs — Ubuntu default + runtime hardening
+# CONFIG_LSM is the boot-time enabled-LSM list (see security/lsm_init.c):
+# LSMs compiled in but missing from this list are disabled at boot. Order
+# follows the kernel's own default ordering convention.
+CONFIG_LSM="landlock,lockdown,yama,apparmor,bpf"
+CONFIG_SECURITY_APPARMOR=y
+CONFIG_SECURITY_YAMA=y
+CONFIG_SECURITY_LANDLOCK=y
+CONFIG_SECURITY_LOCKDOWN_LSM=y
+# SELinux is dead weight here: AppArmor is the Ubuntu default LSM (see CONFIG_LSM
+# above) and nothing selects SECURITY_SELINUX, so =n cleanly drops it and flips
+# DEFAULT_SECURITY to AppArmor.
+CONFIG_SECURITY_SELINUX=n
+# Default lockdown mode is left at the Kconfig default (none). Raise it at
+# runtime via /sys/kernel/security/lockdown or the "lockdown=" boot parameter;
+# forcing integrity/confidentiality here would also block kexec/kdump.
+# Physical-server features — BMC / TPM / ECC (per user requirements)
+CONFIG_RAS=y
+CONFIG_EDAC=m
+CONFIG_EDAC_DECODE_MCE=m
+CONFIG_EDAC_AMD64=m
+CONFIG_EDAC_SKX=m
+CONFIG_EDAC_I10NM=m
+CONFIG_EDAC_SBRIDGE=m             # Sandy Bridge to Broadwell Xeons
+CONFIG_EDAC_IE31200=m             # Xeon E3 / E-series
+CONFIG_AMD_ATL=m
+CONFIG_RAS_FMPM=m
+CONFIG_PCIEAER=y
+CONFIG_ACPI_APEI=y
+CONFIG_ACPI_APEI_GHES=y
+CONFIG_ACPI_APEI_PCIEAER=y
+CONFIG_EDAC_GHES=m
+CONFIG_MEMORY_FAILURE=y
+CONFIG_IPMI_HANDLER=m
+CONFIG_IPMI_SI=m                  # in-band BMC system interface (KCS/SMIC)
+CONFIG_IPMI_POWEROFF=m
+CONFIG_IPMI_WATCHDOG=m
+CONFIG_IPMI_DEVICE_INTERFACE=m    # /dev/ipmi0 — needed by ipmitool
+CONFIG_IPMI_SSIF=m
+CONFIG_SENSORS_CORETEMP=m
+CONFIG_SENSORS_K10TEMP=m
+CONFIG_I2C_CHARDEV=m              # /dev/i2c-* — i2c-tools, DIMM/sensor access
+CONFIG_I2C_I801=m
+CONFIG_I2C_SMBUS=m
+CONFIG_I2C_ALGOBIT=m
+CONFIG_LPC_ICH=m
+CONFIG_INTEL_MEI=m
+CONFIG_INTEL_MEI_ME=m
+# Hardware watchdogs
+CONFIG_ITCO_WDT=m                 # Intel PCH, and QEMU's q35 machine type
+CONFIG_SP5100_TCO=m               # AMD chipsets
+CONFIG_I6300ESB_WDT=m             # QEMU i6300esb device
+CONFIG_WATCHDOG_CORE=m
+CONFIG_TCG_TPM=m
+CONFIG_TCG_CRB=m
+CONFIG_TCG_TIS=m
+CONFIG_HW_RANDOM_TPM=y
+
+# ---------------------------------------------------------------------------
+# Clocksource / TSC
+# ---------------------------------------------------------------------------
+# KTIME_SCALAR removed — hidden (inert) in kernel 7.x
+# (X86_VSYSCALL_EMULATION is set once, in Core / architecture above.)
+
+# ---------------------------------------------------------------------------
+# Disable wireless — not needed on servers
+# ---------------------------------------------------------------------------
+# CONFIG_WLAN is the menuconfig that defaults to y and selects WIRELESS;
+# without this, WIRELESS=n below is overridden and the whole WLAN_VENDOR_*
+# menu gets compiled in. Setting it =n silences both.
+CONFIG_WLAN=n
+CONFIG_WIRELESS=n
+CONFIG_CFG80211=n
+CONFIG_MAC80211=n
+CONFIG_MAC80211_LEDS=n
+CONFIG_RFKILL=n
+
+# ---------------------------------------------------------------------------
+# Disable input / sound / graphics bloat (inherited from x86_64_defconfig)
+# ---------------------------------------------------------------------------
+CONFIG_INPUT=y
+CONFIG_INPUT_KEYBOARD=y
+# Event devices, and USB keyboards including BMC virtual ones
+CONFIG_INPUT_EVDEV=m
+CONFIG_HID=m
+CONFIG_HID_GENERIC=m
+CONFIG_USB_HID=m
+CONFIG_LEDS_CLASS=m
+CONFIG_INPUT_MOUSE=n
+CONFIG_INPUT_JOYSTICK=n
+CONFIG_INPUT_TABLET=n
+CONFIG_INPUT_TOUCHSCREEN=n
+CONFIG_INPUT_MISC=n
+CONFIG_SND=n
+CONFIG_SND_HDA=n
+CONFIG_DRM_I915=n
+CONFIG_PATA_AMD=n
+
+# ---------------------------------------------------------------------------
+# Disable misc defconfig bloat (inherited from x86_64_defconfig; not needed on
+# server targets — nothing selects these, so =n sticks)
+# ---------------------------------------------------------------------------
+CONFIG_MACINTOSH_DRIVERS=n        # Apple iMac/Linux extras
+CONFIG_EEEPC_LAPTOP=n             # ASUS EEE PC laptop extras
+CONFIG_PCCARD=n                   # PC Card (CardBus) stack
+CONFIG_CARDBUS=n
+CONFIG_PCMCIA=n
+CONFIG_YENTA=n                    # consumer-IR (laptop remote) receivers
+CONFIG_USB_PRINTER=n
+CONFIG_USB_HIDDEV=n
+CONFIG_NVRAM=n                    # /dev/nvram char device
+CONFIG_PROVIDE_OHCI1394_DMA_INIT=n  # QEMU/BOCHS OHCI DMA debug init
+
+# ---------------------------------------------------------------------------
+# Disable desktop and laptop leftovers (inherited from x86_64_defconfig)
+# ---------------------------------------------------------------------------
+# Sound core (SND=n above already drops all sound drivers)
+CONFIG_SOUND=n
+
+# Gamepads and force feedback
+CONFIG_HID_SONY=n
+CONFIG_HID_PANTHERLORD=n
+CONFIG_HID_PID=n
+CONFIG_INPUT_FF_MEMLESS=n
+
+# Remotes, touchscreens and special keyboards. Ordinary USB and BMC virtual
+# keyboards use HID_GENERIC + USB_HID, which stay enabled
+CONFIG_HID_GYRATION=n
+CONFIG_HID_NTRIG=n
+CONFIG_HID_PETALYNX=n
+CONFIG_HID_SAMSUNG=n
+CONFIG_HID_SUNPLUS=n
+CONFIG_HID_TOPSEED=n
+CONFIG_I2C_HID=n
+
+# Laptop battery, backlight and hotkeys
+CONFIG_ACPI_AC=n
+CONFIG_ACPI_BATTERY=n
+CONFIG_ACPI_VIDEO=n
+CONFIG_BACKLIGHT_CLASS_DEVICE=n
+CONFIG_ACPI_WMI=n
+CONFIG_WMI_BMOF=n
+CONFIG_INPUT_SPARSEKMAP=n
+
+# Obsolete or niche hardware; VFAT_FS (EFI partitions) does not need MSDOS_FS
+CONFIG_SERIO_SERPORT=n
+CONFIG_INPUT_LEDS=n
+CONFIG_HW_RANDOM_VIA=n
+CONFIG_IOSF_MBI=n
+CONFIG_PATA_OLDPIIX=n
+CONFIG_PATA_SCH=n
+CONFIG_SCSI_SPI_ATTRS=n
+CONFIG_MSDOS_FS=n
+
+# USB network adapters: menu only, no driver in it was enabled
+CONFIG_USB_NET_DRIVERS=n
+
+# Stack usage debugging
+CONFIG_DEBUG_STACK_USAGE=n
+
+# ---- Disable auto-localversion to ensure deterministic package naming ----
+# LOCALVERSION is set via --localversion flag in build-kernel.sh
+CONFIG_LOCALVERSION=""
+CONFIG_LOCALVERSION_AUTO=n

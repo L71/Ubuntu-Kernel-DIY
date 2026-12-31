@@ -1,0 +1,367 @@
+# =============================================================================
+# playbook.yml — Build a rolling-stable Linux kernel
+#
+# Directories (relative to playbook location):
+#   src/     — extracted kernel source
+#   cache/   — cached tarballs + signatures
+#   out/     — built .deb packages (out/modular/ or out/monolithic/)
+#   keys/    — GPG keyring
+#   config/  — kernel config fragment
+#
+# Usage:
+#   # Full build:
+#   ansible-playbook -i ansible/inventory.yml ansible/playbook.yml
+#
+#   # Dry run — resolve version, download tarball, verify signature:
+#   ansible-playbook -i ansible/inventory.yml ansible/playbook.yml -t check
+#
+#   # Override variables:
+#   ansible-playbook -i ansible/inventory.yml ansible/playbook.yml \
+#     -e kernel_branch=longterm
+#   ansible-playbook -i ansible/inventory.yml ansible/playbook.yml \
+#     -e kernel_version=7.4.0
+#   ansible-playbook -i ansible/inventory.yml ansible/playbook.yml \
+#     -e clean_build=true
+#
+#   # Monolithic kernel (no modules, output in out/monolithic/):
+#   ansible-playbook -i ansible/inventory.yml ansible/playbook.yml \
+#     -e modular=false
+#
+# The build script (build-kernel.sh) is kept for reference and compatibility.
+# =============================================================================
+- name: Build rolling-stable kernel
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars/main.yml
+  tasks:
+
+    # ── Prerequisites ──────────────────────────────────────────────────────
+
+    - name: Install build dependencies
+      ansible.builtin.package:
+        name:
+          - build-essential
+          - flex
+          - bison
+          - libssl-dev
+          - libelf-dev
+          - bc
+          - dpkg-dev
+          - debhelper
+          - fakeroot
+          - ccache
+          - rsync
+          - gpg
+          - libdw-dev
+          - curl
+          - jq
+          - xz-utils
+          - dwarves  # pahole, for CONFIG_DEBUG_INFO_BTF
+        state: present
+      become: true
+      tags: [install_deps, never]
+
+    - name: Ensure working directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ cache_dir }}"
+        - "{{ out_dir }}"
+        - "{{ keys_dir }}"
+        - "{{ config_dir }}"
+
+    # ── Parallel jobs ──────────────────────────────────────────────────────
+
+    - name: Detect number of CPUs for parallel make
+      ansible.builtin.shell: nproc
+      register: nproc_result
+      changed_when: false
+      when: num_jobs is undefined or num_jobs == ""
+
+    - name: Set num_jobs from detected CPUs
+      ansible.builtin.set_fact:
+        num_jobs: "{{ nproc_result.stdout | int }}"
+      when: num_jobs is undefined or num_jobs == ""
+
+    # ── Version Resolution ─────────────────────────────────────────────────
+
+    - name: Use pinned kernel version
+      ansible.builtin.set_fact:
+        resolved_version: "{{ kernel_version }}"
+      when: kernel_version | length > 0
+      tags: [check]
+
+    - name: Fetch kernel.org releases.json
+      ansible.builtin.uri:
+        url: https://www.kernel.org/releases.json
+        method: GET
+        return_content: true
+      register: releases_json
+      when: kernel_version | length == 0
+      tags: [check]
+
+    - name: Parse version from releases.json
+      ansible.builtin.shell: |
+        echo '{{ releases_json.content }}' \
+          | jq -r --arg b '{{ kernel_branch }}' \
+            '[.releases[] | select(.moniker == $b)] | .[0].version // empty'
+      register: resolved_version_raw
+      changed_when: false
+      when: kernel_version | length == 0
+      tags: [check]
+
+    - name: Set resolved version from JSON
+      ansible.builtin.set_fact:
+        resolved_version: "{{ resolved_version_raw.stdout }}"
+      when: "'stdout' in resolved_version_raw"
+      tags: [check]
+
+    - name: Fail if version could not be resolved
+      ansible.builtin.fail:
+        msg: >
+          Could not resolve kernel version for branch '{{ kernel_branch }}'.
+          Try --version X.Y.Z
+      when: resolved_version | length == 0
+      tags: [check]
+
+    - name: Set source directory
+      ansible.builtin.set_fact:
+        src_dir: "{{ playbook_dir | dirname }}/src/linux-{{ resolved_version }}"
+      tags: [check, build]
+
+    # ── Download ────────────────────────────────────────────────────────────
+
+    - name: Extract major version for URL
+      ansible.builtin.set_fact:
+        major_version: "{{ resolved_version.split('.')[0] }}"
+      tags: [check]
+
+    - name: Download kernel tarball
+      ansible.builtin.get_url:
+        url: "https://cdn.kernel.org/pub/linux/kernel/v{{ major_version }}.x/linux-{{ resolved_version }}.tar.xz"
+        dest: "{{ cache_dir }}/linux-{{ resolved_version }}.tar.xz"
+        mode: "0644"
+      tags: [check]
+
+    - name: Download tarball signature
+      ansible.builtin.get_url:
+        url: "https://cdn.kernel.org/pub/linux/kernel/v{{ major_version }}.x/linux-{{ resolved_version }}.tar.sign"
+        dest: "{{ cache_dir }}/linux-{{ resolved_version }}.tar.sign"
+        mode: "0644"
+      tags: [check]
+
+    # ── GPG Verification ────────────────────────────────────────────────────
+
+    - name: Decompress tarball for verification and extraction
+      ansible.builtin.shell: |
+        set -euo pipefail
+        # Decompress to cache so we verify and extract the exact same file
+        unxz -c '{{ cache_dir }}/linux-{{ resolved_version }}.tar.xz' \
+          > '{{ cache_dir }}/linux-{{ resolved_version }}.tar'
+      args:
+        executable: /bin/bash
+        creates: '{{ cache_dir }}/linux-{{ resolved_version }}.tar'
+      tags: [check]
+
+    - name: Verify tarball signature
+      ansible.builtin.shell: |
+        set -euo pipefail
+        tmp_gpg_home=$(mktemp -d)
+        gpg --homedir "$tmp_gpg_home" --batch --import \
+          '{{ keys_dir }}/kernel-release-signing.asc' 2>/dev/null
+        gpg --homedir "$tmp_gpg_home" --batch --verify \
+          '{{ cache_dir }}/linux-{{ resolved_version }}.tar.sign' \
+          '{{ cache_dir }}/linux-{{ resolved_version }}.tar'
+        rm -rf "$tmp_gpg_home"
+      args:
+        executable: /bin/bash
+      register: gpg_result
+      changed_when: false
+      tags: [check]
+
+    - name: Show GPG verification output
+      ansible.builtin.debug:
+        msg: "{{ gpg_result.stdout_lines + gpg_result.stderr_lines }}"
+      when: (gpg_result.stdout | length > 0) or (gpg_result.stderr | length > 0)
+      tags: [check]
+
+    # ── Dry-run report ──────────────────────────────────────────────────────
+
+    - name: Report what would be built
+      ansible.builtin.debug:
+        msg:
+          - "Version: {{ resolved_version }}"
+          - "Branch: {{ kernel_branch }}"
+          - "Would build: linux-image-{{ resolved_version }}{{ localversion }}"
+          - "Output dir: {{ out_dir }}/"
+      tags: [check]
+
+    # ── Extract ─────────────────────────────────────────────────────────────
+
+    - name: Clean source tree (if requested)
+      ansible.builtin.file:
+        path: "{{ src_dir }}"
+        state: absent
+      when: clean_build | default(false)
+      tags: [build]
+
+    - name: Extract kernel source
+      ansible.builtin.unarchive:
+        src: "{{ cache_dir }}/linux-{{ resolved_version }}.tar"
+        dest: "{{ src_dir | dirname }}"
+        creates: "{{ src_dir }}"
+        remote_src: true
+      tags: [build]
+
+    # ── Configure ───────────────────────────────────────────────────────────
+
+    - name: Run defconfig
+      ansible.builtin.make:
+        target: defconfig
+        chdir: "{{ src_dir }}"
+        jobs: "{{ num_jobs }}"
+        params:
+          O: "{{ build_dir }}"
+      tags: [build]
+
+    # The fragment describes the modular kernel; =m becomes =y for the monolithic one
+    - name: Convert config fragment for a monolithic kernel
+      ansible.builtin.command:
+        argv:
+          - "{{ playbook_dir | dirname }}/scripts/make-monolithic.sh"
+          - "{{ config_dir }}/kernel.fragment"
+          - "{{ config_fragment }}"
+      when: not modular | bool
+      tags: [build]
+
+    - name: Merge config fragment
+      ansible.builtin.command:
+        argv: "{{ ['scripts/kconfig/merge_config.sh', '-m', '-O', build_dir, build_dir ~ '/.config', config_fragment] }}"
+        chdir: "{{ src_dir }}"
+      tags: [build]
+
+    - name: Run olddefconfig
+      ansible.builtin.make:
+        target: olddefconfig
+        chdir: "{{ src_dir }}"
+        jobs: "{{ num_jobs }}"
+        params:
+          O: "{{ build_dir }}"
+      tags: [build]
+
+    # Fails if any fragment line was silently dropped or overridden
+    - name: Check that every fragment line took effect
+      ansible.builtin.command:
+        argv: "{{ [playbook_dir | dirname ~ '/scripts/check-config.sh', config_fragment, src_dir ~ '/' ~ build_dir ~ '/.config'] }}"
+      changed_when: false
+      tags: [build]
+
+    # ── Build ───────────────────────────────────────────────────────────────
+
+    - name: Build kernel
+      ansible.builtin.make:
+        target: all
+        chdir: "{{ src_dir }}"
+        jobs: "{{ num_jobs }}"
+        params:
+          O: "{{ build_dir }}"
+      register: build_result
+      tags: [build]
+
+    - name: Show build output (last 5 lines)
+      ansible.builtin.debug:
+        msg: "{{ build_result.stdout_lines[-5:] }}"
+      when: build_result.stdout_lines | length > 0
+      tags: [build]
+
+    # ── Package ─────────────────────────────────────────────────────────────
+
+    # Otherwise packages left by the other variant would be copied to out/ too
+    - name: Remove stale packages from previous builds
+      ansible.builtin.shell: |
+        rm -f linux-image-*.deb linux-headers-*.deb linux-libc-dev*.deb *.buildinfo *.changes
+      args:
+        chdir: "{{ src_dir }}"
+      changed_when: false
+      tags: [build]
+
+    - name: Package as .deb
+      ansible.builtin.make:
+        target: bindeb-pkg
+        chdir: "{{ src_dir }}"
+        jobs: 1
+        params:
+          O: "{{ build_dir }}"
+          KDEB_PKGVERSION: "{{ resolved_version }}-1"
+          LOCALVERSION: "{{ localversion }}"
+          KDEB_SOURCE_COMPRESS: gzip
+      environment:
+        # Skip the very large -dbg package CONFIG_DEBUG_INFO would produce
+        DEB_BUILD_PROFILES: pkg.linux-upstream.nokerneldbg
+      register: deb_result
+      tags: [build]
+
+    # ── Copy artifacts to out/ ─────────────────────────────────────────────
+
+    - name: Copy build artifacts to out/
+      ansible.builtin.shell: |
+        set -euo pipefail
+        for f in linux-image-*.deb linux-headers-*.deb linux-libc-dev*.deb *.buildinfo *.changes; do
+          [ -f "$f" ] && cp "$f" "{{ out_dir }}/"
+        done
+      args:
+        chdir: "{{ src_dir }}"
+        executable: /bin/bash
+      tags: [build]
+
+    # ── Report ──────────────────────────────────────────────────────────────
+
+    - name: Find linux-image .deb in output dir
+      ansible.builtin.find:
+        paths: "{{ out_dir }}"
+        patterns: "linux-image-*.deb"
+      register: deb_files
+
+    - name: Fail if no .deb was produced
+      ansible.builtin.fail:
+        msg: "No .deb found in {{ out_dir }} — check the build log above"
+      when: deb_files.files | length == 0
+
+    # The output dir may also hold older packages; the newest is the one just built
+    - name: Set fact for the built .deb
+      ansible.builtin.set_fact:
+        built_deb_path: "{{ (deb_files.files | sort(attribute='mtime') | last).path }}"
+        built_deb_name: "{{ (deb_files.files | sort(attribute='mtime') | last).path | basename }}"
+      when: deb_files.files | length > 0
+
+    - name: Find linux-libc-dev .deb in output dir
+      ansible.builtin.find:
+        paths: "{{ out_dir }}"
+        patterns: "linux-libc-dev_*.deb"
+      register: libc_deb_files
+
+    - name: Report linux-libc-dev .deb
+      ansible.builtin.debug:
+        msg: "linux-libc-dev: {{ (libc_deb_files.files | sort(attribute='mtime') | last).path }}"
+      when: libc_deb_files.files | length > 0
+
+    - name: Show install instructions
+      ansible.builtin.debug:
+        msg:
+          - ""
+          - "================================================================="
+          - "  Build complete!"
+          - "  Package:  {{ built_deb_path }}"
+          - "  Version:  {{ resolved_version }}{{ localversion }}"
+          - ""
+          - "  To install on a target:"
+          - "    scp {{ built_deb_path }} <target>:"
+          - "    ssh <target> 'sudo apt install ./{{ built_deb_name }}'"
+          - "    ssh <target> 'sudo reboot'"
+          - "================================================================="
+          - ""
+      when: deb_files.files | length > 0
