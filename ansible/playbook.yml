@@ -69,10 +69,12 @@
         state: directory
         mode: "0755"
       loop:
+        - "{{ src_root_dir }}"
         - "{{ cache_dir }}"
         - "{{ out_dir }}"
         - "{{ keys_dir }}"
         - "{{ config_dir }}"
+      tags: [check, build]
 
     # ── Parallel jobs ──────────────────────────────────────────────────────
 
@@ -130,7 +132,7 @@
 
     - name: Set source directory
       ansible.builtin.set_fact:
-        src_dir: "{{ playbook_dir | dirname }}/src/linux-{{ resolved_version }}"
+        src_dir: "{{ src_root_dir }}/linux-{{ resolved_version }}"
       tags: [check, build]
 
     # ── Download ────────────────────────────────────────────────────────────

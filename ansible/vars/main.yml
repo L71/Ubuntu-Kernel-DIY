@@ -3,6 +3,7 @@
 # =============================================================================
 
 # Directory paths (relative to playbook location)
+src_root_dir: "{{ playbook_dir | dirname }}/src"   # parent of src/linux-<ver>/
 cache_dir: "{{ playbook_dir | dirname }}/cache"
 out_dir: "{{ playbook_dir | dirname }}/out/{{ 'modular' if modular | bool else 'monolithic' }}"
 keys_dir: "{{ playbook_dir | dirname }}/keys"
